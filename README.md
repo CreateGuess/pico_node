@@ -31,7 +31,6 @@ pico_node/
 ```bash
 sudo apt update
 sudo apt install -y libjpeg-dev libvpx-dev libsrtp2-dev
-
 sudo apt install -y libsrtp2-dev libdrm-dev
 sudo apt install libdrm-dev
 

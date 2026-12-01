@@ -15,6 +15,7 @@ struct WebStatus
 
 /**
  * @brief 管理网页服务、信令接口及每个观看者的 WebRTC 媒体管线。
+ * - 提供网页、状态接口和视频协商接口，只有一个
  * @details 主循环按 topic 投递 JPEG，HTTP 工作线程负责协商；每路媒体线程解码编码一次，再分发给该路观看会话。
  */
 class WebRtcServer

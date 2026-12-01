@@ -27,12 +27,17 @@ namespace
   // 保存某一路收到的最新图像和接收统计，每个Topic一个
   struct Receiver
   {
+    // 通过消息边界校验的累计帧数；校验失败的累计消息数
     std::atomic<unsigned long long> frames{0}, invalid{0};
+    // 最近一次收到有效消息的单调时钟时间，单位为毫秒；尚未收到有效消息时为负值。
     std::atomic<long long> last_frame_ms{-1};
+    // 防止回调和主循环同时修改缓冲
     std::mutex mutex;
     // 保存最新的有效 JPEG，或首条无效消息的原始字节；允许为空。
     xbus::SharedBuffer snapshot;
+    // 第一条无效信息，用于诊断
     xbus::SharedBuffer invalid_sample;
+    // 是否需要由主循环输出诊断
     bool invalid_sample_pending = false;
   };
 
@@ -75,7 +80,7 @@ int main()
   AppConfig config;
   try
   {
-    // 获取build目录的绝对路径
+    // 获取build目录的绝对路径，directory = "/home/pi/pico/build";
     const auto directory = executableDirectory();
     // 配置文件路径为 build/config/pico_node.json，加载配置文件
     config = loadConfig(directory / "config/pico_node.json");
@@ -103,9 +108,12 @@ int main()
     return 1;
   // 3. 按配置顺序为各话题创建独立接收状态，保留全部订阅句柄。
   // subscribe(topic名称，回调函数，接收数据协议)，返回值为订阅句柄
+  // 相当于：告诉XBus，我需要这个指定的topic消息，消息到达时调用这个函数
   using SubscriptionHandle = decltype(node->subscribe(config.topics.front(), std::function<void(xbus::Event)>{},
                                                       xbus::SubscriptionOptions{xbus::schema::hash("camera.jpeg@v1")}));
+  // 订阅句柄，退出时通过它们取消订阅
   std::vector<SubscriptionHandle> subscriptions;
+  // 各topic的图像和统计状态
   std::vector<std::shared_ptr<Receiver>> states;
   bool failed = false;
   for (const auto &topic : config.topics)
@@ -118,6 +126,7 @@ int main()
       camframe::JpegView view;
       // 解析 JPEG 数据
       if (camframe::parse_jpeg(bytes.data(), bytes.size(), view)) {
+        // 进入失败处理
         // 仅保留首条失败样本，日志输出交给主循环，避免阻塞接收回调。
         if (state->invalid.fetch_add(1) == 0) {
           std::lock_guard<std::mutex> lock(state->mutex);
@@ -130,7 +139,8 @@ int main()
       // 通过 SharedBuffer 保持数据所有权，确保回调返回后数据仍然有效。
       if (save || web) {
         std::lock_guard<std::mutex> lock(state->mutex);
-        if (web || state->snapshot.empty()) state->snapshot = bytes;
+        if (web || state->snapshot.empty()) 
+          state->snapshot = bytes;
       }
       // 3.3 记录单调时钟时间及有效消息数，供主循环和网页状态接口读取。
       state->last_frame_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -237,8 +247,7 @@ int main()
           image = std::move(state->snapshot);
           state->snapshot = xbus::SharedBuffer{};
         }
-        // 媒体处理在回调之外执行，期间不持有帧缓冲互斥锁。
-        // 即使没有新图像，也需要回收已经断开的会话。
+        // 主循环将图像数据交给媒体服务
         server->push(topic, image);
         if (!server->healthy())
         {
@@ -253,6 +262,7 @@ int main()
       last_report = now;
       report = now + 1s;
     }
+    // 网页模式约每 33 毫秒取走最新帧
     std::this_thread::sleep_for(web ? 33ms : 50ms);
   }
   // 6. 取消订阅并等待回调结束，再关闭节点，避免清理过程与回调并发。

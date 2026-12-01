@@ -16,6 +16,7 @@
 #include <iterator>
 #include <mutex>
 #include <map>
+#include <regex>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -83,6 +84,7 @@ namespace
   }
 
   // 每个观看者仅持有 RTP 打包和 WebRTC 连接，共用服务端的 H.264 编码结果。
+  // 给一个浏览器视频打包并发送数据，每个观看链接一个Peer
   struct Peer
   {
     GstElement *pipeline = nullptr;
@@ -104,7 +106,7 @@ namespace
      * @brief 为一个观看者创建 H.264 到 WebRTC 的发送管线，不创建解码器和编码器。
      * @throws std::runtime_error 管线解析或启动失败。
      */
-    explicit Peer(std::shared_ptr<std::atomic<bool>> request, const std::string &codec) : request_keyframe(std::move(request))
+    explicit Peer(std::shared_ptr<std::atomic<bool>> request, const std::string &codec, const std::string &offer) : request_keyframe(std::move(request))
     {
       // 1. 生成会话标识，供网页断开时删除对应会话。
 
@@ -150,14 +152,42 @@ namespace
        * name=rtc	为组件指定名称
        * bundle-policy=max-bundle	表示尽可能将多个媒体流复用到同一个 ICE/DTLS Transport 上
        */
-      const std::string description = codec == "vp8" ?
-          "appsrc name=jpeg is-live=true format=time do-timestamp=true block=false max-bytes=2097152 caps=video/x-vp8,width=1280,height=720,framerate=30/1 "
-          "! rtpvp8pay pt=96 ! application/x-rtp,media=video,encoding-name=VP8,payload=96,clock-rate=90000 ! webrtcbin name=rtc bundle-policy=max-bundle" :
-          "appsrc name=jpeg is-live=true format=time do-timestamp=true block=false max-bytes=2097152 "
-          "caps=video/x-h264,stream-format=byte-stream,alignment=au,profile=constrained-baseline,level=3.1,width=1280,height=720,framerate=30/1 "
-          "! rtph264pay pt=96 config-interval=-1 aggregate-mode=zero-latency ! application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000,packetization-mode=(string)1 "
-          "! webrtcbin name=rtc bundle-policy=max-bundle";
+      std::string description = codec == "vp8" ? "appsrc name=jpeg is-live=true format=time do-timestamp=true block=false max-bytes=2097152 caps=video/x-vp8,width=1280,height=720,framerate=30/1 "
+                                                       "! rtpvp8pay pt=96 ! application/x-rtp,media=video,encoding-name=VP8,payload=96,clock-rate=90000 ! webrtcbin name=rtc bundle-policy=max-bundle"
+                                                     : "appsrc name=jpeg is-live=true format=time do-timestamp=true block=false max-bytes=2097152 "
+                                                       "caps=video/x-h264,stream-format=byte-stream,alignment=au,profile=constrained-baseline,level=3.1,width=1280,height=720,framerate=30/1 "
+                                                       "! rtph264pay pt=96 config-interval=-1 aggregate-mode=zero-latency ! application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000,packetization-mode=(string)1 "
+                                                       "! webrtcbin name=rtc bundle-policy=max-bundle";
+      // 按浏览器提议选择负载类型，H.264 仅接受受限基线及非交错封包。
+      int payload = -1;
+      const std::regex mapping(codec == "vp8" ? "a=rtpmap:([0-9]+) VP8/90000" : "a=rtpmap:([0-9]+) H264/90000", std::regex::icase);
+      for (auto it = std::sregex_iterator(offer.begin(), offer.end(), mapping); it != std::sregex_iterator(); ++it)
+      {
+        const std::string number = (*it)[1].str();
+        if (codec != "vp8")
+        {
+          std::smatch match;
+          if (!std::regex_search(offer, match, std::regex("a=fmtp:" + number + " ([^\\r\\n]+)")))
+            continue;
+          const std::string parameters = match[1].str();
+          if (parameters.find("packetization-mode=1") == std::string::npos ||
+              !std::regex_search(parameters, std::regex("profile-level-id=42[eE]0[0-9a-fA-F]{2}")))
+            continue;
+        }
+        payload = std::stoi(number);
+        break;
+      }
+      if (payload < 0 || payload > 127)
+        throw std::runtime_error("浏览器未提供兼容的视频编码负载类型");
+      for (const std::string token : {"pt=96", "payload=96"})
+      {
+        const auto position = description.find(token);
+        if (position != std::string::npos)
+          description.replace(position, token.size(), token.substr(0, token.find('=') + 1) + std::to_string(payload));
+      }
+      //创建发送管线，链路是：appsrc → rtph264pay/vp8 → webrtcbin
       pipeline = gst_parse_launch(description.c_str(), &error);
+
       // 3. 检查解析结果，如果失败则释放资源并抛出异常。
       if (error || !pipeline)
       {
@@ -171,12 +201,13 @@ namespace
       }
       // 4. 保留输入组件及连接组件的引用，启动管线等待图像与浏览器协商。
 
-      // 根据组件名称从 GstBin 中查找对应的 Element
+      // 根据组件名称从创建的管线pipeline中查找对应的 Element
       source = gst_bin_get_by_name(GST_BIN(pipeline), "jpeg");
       rtc = gst_bin_get_by_name(GST_BIN(pipeline), "rtc");
 
       // 将浏览器丢包后请求的关键帧转交共享编码器，回调状态独立持有。
       auto *pad = gst_element_get_static_pad(source, "src");
+
       auto *flag = new std::shared_ptr<std::atomic<bool>>(request_keyframe);
 
       // 	GST_PAD_PROBE_TYPE_EVENT_UPSTREAM：监听上游事件
@@ -188,6 +219,8 @@ namespace
           return GST_PAD_PROBE_OK; }, flag, [](gpointer data)
                         { delete static_cast<std::shared_ptr<std::atomic<bool>> *>(data); });
       gst_object_unref(pad);
+
+      // 请求管线进入运行状态；常见状态：NULL（未工作） → READY（准备资源） → PAUSED（准备数据流） → PLAYING（运行）
       if (gst_element_set_state(pipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE)
       {
         close();
@@ -367,7 +400,9 @@ namespace
     }
   };
 
-  /** @brief 同一 topic 的观看者共享一套 JPEG 解码和 H.264 编码管线，独立线程拉取编码帧。 */
+  /** @brief 同一 topic 的观看者共享一套 JPEG 解码和 H.264 编码管线，独立线程拉取编码帧。
+   *- 	JPEG 解码、像素转换、H.264 硬件编码，每个正在使用的topic一套
+   */
   struct SharedEncoder
   {
     // 整个编码管线
@@ -439,19 +474,19 @@ namespace
        * max-buffers=8	内部队列最多缓存 8 个 Buffer
        * drop=false	队列满时不主动丢弃编码数据，而是产生背压
        */
-      const std::string description = selected_codec == "vp8" ?
-          "appsrc name=input is-live=true format=time do-timestamp=true block=false max-bytes=8388608 caps=image/jpeg,framerate=30/1 "
-          "! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! jpegdec ! videoconvert ! videoscale "
-          "! video/x-raw,format=I420,width=1280,height=720 ! vp8enc name=encoder deadline=1 cpu-used=8 target-bitrate=" +
-          std::to_string(bitrate) + " keyframe-max-dist=" + std::to_string(gop) +
-          " ! appsink name=output sync=false max-buffers=8 drop=false" :
-          "appsrc name=input is-live=true format=time do-timestamp=true block=false max-bytes=8388608 "
-          "caps=image/jpeg,framerate=30/1 ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
-          "! jpegdec ! videoconvert ! videoscale ! video/x-raw,format=NV12,width=1280,height=720 "
-          "! mpph264enc name=encoder profile=baseline level=3.1 rc-mode=cbr bps=" +
-          std::to_string(bitrate) + " gop=" + std::to_string(gop) +
-          " ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au,profile=constrained-baseline,level=3.1 "
-          "! appsink name=output sync=false max-buffers=8 drop=false";
+      const std::string description = selected_codec == "vp8" ? "appsrc name=input is-live=true format=time do-timestamp=true block=false max-bytes=8388608 caps=image/jpeg,framerate=30/1 "
+                                                                "! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! jpegdec ! videoconvert ! videoscale "
+                                                                "! video/x-raw,format=I420,width=1280,height=720 ! vp8enc name=encoder deadline=1 cpu-used=8 target-bitrate=" +
+                                                                    std::to_string(bitrate) + " keyframe-max-dist=" + std::to_string(gop) +
+                                                                    " ! appsink name=output sync=false max-buffers=8 drop=false"
+                                                              : "appsrc name=input is-live=true format=time do-timestamp=true block=false max-bytes=8388608 "
+                                                                "caps=image/jpeg,framerate=30/1 ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
+                                                                "! jpegdec ! videoconvert ! videoscale ! video/x-raw,format=NV12,width=1280,height=720 "
+                                                                "! mpph264enc name=encoder profile=baseline level=3.1 rc-mode=cbr bps=" +
+                                                                    std::to_string(bitrate) + " gop=" + std::to_string(gop) +
+                                                                    // profile 和 level 由解析器读取 SPS，避免拒绝编码器初始报告的 Caps。
+                                                                    " ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au "
+                                                                    "! appsink name=output sync=false max-buffers=8 drop=false";
 
       // 创建并启动 Pipeline
       pipeline = gst_parse_launch(description.c_str(), &error);
@@ -502,7 +537,12 @@ namespace
           if (message) {
             GError* err = nullptr; gchar* debug = nullptr;
             gst_message_parse_error(message, &err, &debug);
-            std::cerr << "Shared encoder failed: " << err->message << '\n';
+            // 输出报错组件和调试详情，区分格式协商失败与硬件编码失败。
+            std::cerr << "Shared encoder failed: " << (err ? err->message : "Unknown error")
+                      << " source=" << (GST_MESSAGE_SRC(message) ? GST_OBJECT_NAME(GST_MESSAGE_SRC(message)) : "unknown")
+                      << '\n';
+            if (debug)
+              std::cerr << "Shared encoder debug: " << debug << '\n';
             g_error_free(err); g_free(debug); gst_message_unref(message);
             failed = true;
             break;
@@ -549,6 +589,7 @@ struct WebRtcServer::Impl
   GMainLoop *loop = nullptr;
   std::mutex mutex;
   // 每路独立保留编码器、关键帧请求与会话，避免不同相机的数据混流。
+  // 保存某一路的编码器和观看会话，每个topic一个
   struct Stream
   {
     std::vector<std::shared_ptr<Peer>> peers;
@@ -577,6 +618,13 @@ struct WebRtcServer::Impl
    */
   Impl(int port, const std::string &path, int target_bitrate, int keyframe_interval, const std::string &selected_codec, const std::vector<std::string> &topics, std::function<std::vector<WebStatus>()> get_status) : bitrate(target_bitrate), gop(keyframe_interval), codec(selected_codec), status(std::move(get_status))
   {
+    // Stream初始状态
+    // peers：空
+    // encoder：空
+    // failed：false
+    // encoder_instances：0
+    // encoded_frames：0
+    // request_keyframe 指向的标志：true
     for (const auto &topic : topics)
       streams.emplace(topic, std::make_unique<Stream>());
     // 1. 初始化 GStreamer，并检查媒体链路需要的运行时插件。
@@ -584,6 +632,9 @@ struct WebRtcServer::Impl
     for (const char *name : {"appsrc", "appsink", "jpegdec", "videoconvert", "videoscale", codec == "vp8" ? "vp8enc" : "mpph264enc", codec == "vp8" ? "rtpvp8pay" : "h264parse", codec == "vp8" ? "rtpvp8pay" : "rtph264pay", "webrtcbin", "nicesrc"})
     {
       // 要查找Element工厂名称，返回对应GstElementFactory指针
+      // 插件：提供组件实现的动态库
+      // 工厂：创建某种组件的入口
+      // 元素：实际创建出来并参与工作的组件对象
       auto *factory = gst_element_factory_find(name);
       if (!factory)
         throw std::runtime_error(std::string("缺少 GStreamer 插件：") + name + "；请安装所选编码对应的插件及依赖");
@@ -601,8 +652,12 @@ struct WebRtcServer::Impl
     http.set_read_timeout(10, 0);
     http.set_write_timeout(10, 0);
     // 3. 注册网页和状态接口；状态计数来自 XBus，不代表浏览器已呈现帧数。
+
+    // 返回网页
     http.Get("/", [this](const httplib::Request &, httplib::Response &res)
              { res.set_content(page, "text/html; charset=utf-8"); });
+
+    // 返回各路接收和编码状态
     http.Get("/api/status", [this](const httplib::Request &, httplib::Response &res)
              {
       const auto snapshots = status();
@@ -625,21 +680,47 @@ struct WebRtcServer::Impl
       res.set_content(Json{{"cameras", cameras}, {"received", received}, {"invalid", invalid}, {"peers", peer_count}}.dump(), "application/json"); });
 
     // 4. 注册协商接口：校验提议 → 分配会话 → 生成应答 → 返回 SDP 和会话标识。
+
+    // 为某个topic建立视频会话
     http.Post("/offer", [this](const httplib::Request &req, httplib::Response &res)
               {
       std::shared_ptr<Peer> peer;
       try {
         Json json = Json::parse(req.body);
-        if (json.at("type") != "offer" || !json.at("sdp").is_string()) throw std::runtime_error("Expected SDP offer");
+        // 检查sdp协商结果
+        if (json.at("type") != "offer" || !json.at("sdp").is_string()) 
+        {
+          throw std::runtime_error("Expected SDP offer");
+        }
         {
           std::lock_guard<std::mutex> lock(mutex);
           const auto topic = json.at("topic").get<std::string>();
           const auto found = streams.find(topic);
-          if (found == streams.end()) { res.status = 404; res.set_content("未配置该相机话题", "text/plain; charset=utf-8"); return; }
+          // 检查浏览器查看的topic订阅本地streams中是否存在
+          if (found == streams.end()) 
+          { 
+            res.status = 404; res.set_content("未配置该相机话题", "text/plain; charset=utf-8"); 
+            return; 
+          }
+          // 获取Stream对象引用，检查是否编码失败或观看者数量超过限制
           auto& stream = *found->second;
-          if (stream.failed) { res.status = 503; res.set_content("该相机编码异常，请检查服务日志", "text/plain; charset=utf-8"); return; }
-          if (stream.peers.size() >= 4) { res.status = 503; res.set_content("Viewer limit reached", "text/plain"); return; }
-          peer = std::make_shared<Peer>(stream.request_keyframe, codec);
+          if (stream.failed) 
+          { 
+            res.status = 503; 
+            res.set_content("该相机编码异常，请检查服务日志", "text/plain; charset=utf-8"); 
+            return; 
+          }
+          if (stream.peers.size() >= 4) 
+          { 
+            res.status = 503; 
+            res.set_content("Viewer limit reached", "text/plain"); 
+            return; 
+          }
+          // 创建一个新的Peer对象，传入关键帧请求标志和编码格式
+          // negotiated = false;
+          // congested = false;
+          // waiting_keyframe = true;
+          peer = std::make_shared<Peer>(stream.request_keyframe, codec, json.at("sdp").get<std::string>());
           stream.peers.push_back(peer);
         }
         // ICE 候选收集可能阻塞，协商期间不持有会话集合的互斥锁。
@@ -648,9 +729,12 @@ struct WebRtcServer::Impl
       } catch (const std::exception& error) {
         if (peer) remove(peer->id);
         std::cerr << "Offer failed: " << error.what() << '\n';
-        res.status = 400; res.set_content("Cannot negotiate video; check server logs and H.264 support", "text/plain");
+        res.status = 400; 
+        res.set_content("Cannot negotiate video; check server logs and H.264 support", "text/plain");
       } });
     // 5. 注册主动断开接口；移除集合引用后，由最后一个持有者释放媒体资源。
+
+    // 删除一个会话
     http.Delete(R"(/session/([a-f0-9-]+))", [this](const httplib::Request &req, httplib::Response &res)
                 { remove(req.matches[1].str()); res.status = 204; });
     // 6. 绑定端口，先启动媒体事件循环，再启动 HTTP 请求处理。
